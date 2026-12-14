@@ -194,17 +194,19 @@ func (c *casService) BatchReadBlobs(ctx context.Context, req *repb.BatchReadBlob
 	}
 
 	digests := req.GetDigests()
+	if len(digests) == 0 {
+		return &repb.BatchReadBlobsResponse{}, nil
+	}
 	responses := make([]*repb.BatchReadBlobsResponse_Response, len(digests))
-	if len(digests) <= 1 {
-		for i, bd := range digests {
-			responses[i] = c.readOne(ctx, bd, compressor)
-			if err := ctx.Err(); err != nil {
-				return nil, status.FromContextError(err).Err()
-			}
+	if len(digests) == 1 {
+		responses[0] = c.readOne(ctx, digests[0], compressor)
+		if err := ctx.Err(); err != nil {
+			return nil, status.FromContextError(err).Err()
 		}
 		return &repb.BatchReadBlobsResponse{Responses: responses}, nil
 	}
 
+	// Per-RPC concurrency cap for multi-digest batches.
 	const batchReadConcurrency = 16
 	workers := min(batchReadConcurrency, len(digests))
 	jobs := make(chan int, workers)
