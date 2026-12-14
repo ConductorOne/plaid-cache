@@ -4,7 +4,11 @@
 package reapi
 
 import (
+	"context"
+	"sync"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	repb "github.com/bazelbuild/remote-apis/build/bazel/remote/execution/v2"
 	"google.golang.org/grpc/codes"
@@ -12,6 +16,7 @@ import (
 	"google.golang.org/protobuf/proto"
 
 	"github.com/conductorone/plaid-cache/internal/bazel"
+	"github.com/conductorone/plaid-cache/internal/ids"
 )
 
 // TestRRCCLocalClosureMetrics records a complete synthetic repository closure.
@@ -180,6 +185,101 @@ func TestRRCCLocalClosureMetricsIgnoreOrdinaryActions(t *testing.T) {
 	if got := h.srv.RRCCMetrics(); got != (RRCCMetricsSnapshot{}) {
 		t.Fatalf("RRCCMetrics = %+v, want zero", got)
 	}
+}
+
+// TestRRCCLocalClosureDeduplicatesAndParallelizesRemoteProbes verifies that
+// identical file digests across a Tree are probed once against the shared tier
+// and distinct remote files are probed concurrently via HasObject.
+func TestRRCCLocalClosureDeduplicatesAndParallelizesRemoteProbes(t *testing.T) {
+	shared := &rrccProbeRemote{
+		sharedActionCache: sharedActionCache{uploads: make(chan struct{}, 32)},
+		barrier:           make(chan struct{}),
+	}
+	writer := newHarnessWithRemote(t, true, nil, shared)
+	reader := newHarnessWithRemote(t, true, nil, shared)
+
+	marker := []byte("recorded inputs")
+	fileA := []byte("file A")
+	fileB := []byte("file B")
+	putBlob(t, writer, marker)
+	shared.waitForUpload(t)
+	putBlob(t, writer, fileA)
+	shared.waitForUpload(t)
+	putBlob(t, writer, fileB)
+	shared.waitForUpload(t)
+
+	digestA := digestOf(fileA)
+	digestB := digestOf(fileB)
+	tree := &repb.Tree{
+		Root: &repb.Directory{
+			Files: []*repb.FileNode{
+				{Name: "a1.txt", Digest: digestA},
+				{Name: "a2.txt", Digest: digestA},
+				{Name: "b1.txt", Digest: digestB},
+				{Name: "b2.txt", Digest: digestB},
+			},
+		},
+	}
+	treeDigest := putTree(t, writer, tree)
+	shared.waitForUpload(t)
+
+	action := digestOf([]byte("rrcc cold remote probes"))
+	putRRCCActionResult(t, writer, action, digestOf(marker), treeDigest)
+	shared.waitForUpload(t)
+
+	// Require two concurrent HasObject probes for fileA and fileB to arrive
+	// before releasing either; serial probing would deadlock until timeout.
+	shared.targetIDs = map[ids.OutputID]struct{}{
+		mustOutputID(t, digestA): {},
+		mustOutputID(t, digestB): {},
+	}
+	shared.armBarrier.Store(true)
+
+	if _, err := reader.ac.GetActionResult(ctx(t), &repb.GetActionResultRequest{ActionDigest: action}); err != nil {
+		t.Fatalf("GetActionResult on cold node: %v", err)
+	}
+	if got := reader.srv.RRCCMetrics(); got.Complete != 1 {
+		t.Fatalf("RRCCMetrics = %+v, want Complete=1", got)
+	}
+	if got := shared.targetHeadCalls.Load(); got != 2 {
+		t.Fatalf("HasObject calls for deduplicated fileA/fileB = %d, want 2", got)
+	}
+}
+
+type rrccProbeRemote struct {
+	sharedActionCache
+	armBarrier      atomic.Bool
+	targetIDs       map[ids.OutputID]struct{}
+	targetHeadCalls atomic.Int32
+	barrierOnce     sync.Once
+	barrier         chan struct{}
+}
+
+func (r *rrccProbeRemote) HasObject(ctx context.Context, output ids.OutputID) (bool, error) {
+	if r.armBarrier.Load() {
+		if _, isTarget := r.targetIDs[output]; isTarget {
+			if r.targetHeadCalls.Add(1) >= 2 {
+				r.barrierOnce.Do(func() { close(r.barrier) })
+			}
+			select {
+			case <-r.barrier:
+			case <-ctx.Done():
+				return false, ctx.Err()
+			case <-time.After(3 * time.Second):
+				return false, context.DeadlineExceeded
+			}
+		}
+	}
+	return r.sharedActionCache.HasObject(ctx, output)
+}
+
+func mustOutputID(t *testing.T, d *repb.Digest) ids.OutputID {
+	t.Helper()
+	parsed, err := bazel.ParseDigest(d.GetHash())
+	if err != nil {
+		t.Fatalf("ParseDigest(%q): %v", d.GetHash(), err)
+	}
+	return ids.OutputID(parsed)
 }
 
 // putRRCCActionResult stores Bazel's synthetic repository-cache result shape.

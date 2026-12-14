@@ -109,6 +109,18 @@ func (f *fakeRemote) GetObject(_ context.Context, o ids.OutputID) (io.ReadCloser
 	return io.NopCloser(bytes.NewReader(body)), int64(len(body)), nil
 }
 
+// HasObject reports whether a programmed body is present.
+func (f *fakeRemote) HasObject(_ context.Context, o ids.OutputID) (bool, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.calls = append(f.calls, "HasObject")
+	if f.getObjectErr != nil {
+		return false, f.getObjectErr
+	}
+	_, ok := f.objects[o]
+	return ok, nil
+}
+
 // PutObject stores a body, verifying that the declared size matches the bytes
 // the uploader actually handed over.
 func (f *fakeRemote) PutObject(ctx context.Context, o ids.OutputID, r io.ReadSeeker, size int64) error {

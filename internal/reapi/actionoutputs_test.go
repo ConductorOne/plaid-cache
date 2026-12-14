@@ -143,6 +143,12 @@ func (s *sharedActionCache) GetObject(_ context.Context, output ids.OutputID) (i
 	return nil, 0, remote.ErrMiss
 }
 
+// HasObject reports whether the object is still present in the shared backend.
+func (s *sharedActionCache) HasObject(_ context.Context, output ids.OutputID) (bool, error) {
+	_, ok := s.objects.Load(output)
+	return ok, nil
+}
+
 // PutObject copies the stream because the cache closes it after upload.
 func (s *sharedActionCache) PutObject(_ context.Context, output ids.OutputID, body io.ReadSeeker, _ int64) error {
 	data, err := io.ReadAll(body)

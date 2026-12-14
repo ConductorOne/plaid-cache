@@ -50,6 +50,7 @@ const (
 	opGetAction operation = iota
 	opPutAction
 	opGetObject
+	opHeadObject
 	opPutObject
 	numOperations
 )
@@ -63,6 +64,8 @@ func (o operation) String() string {
 		return "put_action"
 	case opGetObject:
 		return "get_object"
+	case opHeadObject:
+		return "head_object"
 	case opPutObject:
 		return "put_object"
 	}
