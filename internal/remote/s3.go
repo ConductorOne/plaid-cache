@@ -213,6 +213,35 @@ func (s *S3) getObject(ctx context.Context, o ids.OutputID) (io.ReadCloser, int6
 	return out.Body, size, nil
 }
 
+// HasObject checks whether a body exists in the bucket using HeadObject so
+// presence probes do not open a response body or tear down HTTP/1.1 keep-alive
+// connections.
+func (s *S3) HasObject(ctx context.Context, o ids.OutputID) (bool, error) {
+	start := time.Now()
+	ok, err := s.hasObject(ctx, o)
+	statErr := err
+	if err == nil && !ok {
+		statErr = ErrMiss
+	}
+	s.stats.observe(opHeadObject, statErr, time.Since(start))
+	return ok, err
+}
+
+// hasObject is HasObject without the timing.
+func (s *S3) hasObject(ctx context.Context, o ids.OutputID) (bool, error) {
+	_, err := s.client.HeadObject(ctx, &s3.HeadObjectInput{
+		Bucket: aws.String(s.bucket),
+		Key:    aws.String(s.keys.objectKey(o)),
+	})
+	if err != nil {
+		if isNotFound(err) {
+			return false, nil
+		}
+		return false, fmt.Errorf("HasObject: %w", err)
+	}
+	return true, nil
+}
+
 // PutObject stores a body, skipping the upload if the key already holds one.
 //
 // Bodies are content-addressed, so an existing key by definition holds

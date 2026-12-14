@@ -315,8 +315,8 @@ func (c *Cache) getRemote(ctx context.Context, a ids.ActionID) (Result, error) {
 
 // HasRemote reports whether an action and its body are both available from the shared tier.
 //
-// It opens the remote body and closes it without reading, which obtains the
-// storage service's presence verdict without faulting bytes into the local tier.
+// It uses HasObject (HeadObject on S3) so presence probes neither transfer body
+// bytes nor force HTTP/1.1 connection teardown by closing unread response bodies.
 func (c *Cache) HasRemote(ctx context.Context, a ids.ActionID) bool {
 	if !c.cfg.RemoteEnabled() {
 		return false
@@ -325,11 +325,8 @@ func (c *Cache) HasRemote(ctx context.Context, a ids.ActionID) bool {
 	if err != nil {
 		return false
 	}
-	body, _, err := c.rem.GetObject(ctx, outputID)
-	if err != nil {
-		return false
-	}
-	return body.Close() == nil
+	ok, err := c.rem.HasObject(ctx, outputID)
+	return err == nil && ok
 }
 
 // Has reports whether an action already resolves to a readable body,

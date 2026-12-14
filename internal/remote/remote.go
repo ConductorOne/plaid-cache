@@ -45,6 +45,10 @@ type Backend interface {
 	// GetObject opens a body. The caller must close the reader.
 	GetObject(ctx context.Context, o ids.OutputID) (io.ReadCloser, int64, error)
 
+	// HasObject reports whether a body exists without opening or transferring
+	// its bytes. A missing object returns (false, nil).
+	HasObject(ctx context.Context, o ids.OutputID) (bool, error)
+
 	// PutObject stores a body. Bodies are content-addressed and therefore
 	// immutable, so an implementation may skip the write if the key exists.
 	PutObject(ctx context.Context, o ids.OutputID, r io.ReadSeeker, size int64) error
@@ -130,6 +134,9 @@ func (Noop) PutAction(context.Context, ids.ActionID, ids.OutputID, time.Time) er
 func (Noop) GetObject(context.Context, ids.OutputID) (io.ReadCloser, int64, error) {
 	return nil, 0, ErrMiss
 }
+
+// HasObject always reports absent.
+func (Noop) HasObject(context.Context, ids.OutputID) (bool, error) { return false, nil }
 
 // PutObject discards the body.
 func (Noop) PutObject(context.Context, ids.OutputID, io.ReadSeeker, int64) error { return nil }

@@ -352,6 +352,64 @@ func TestS3GetObjectServerErrorIsNotMiss(t *testing.T) {
 	}
 }
 
+// TestS3HasObjectUsesHeadAndReusesConnections verifies that HasObject issues
+// HTTP HEAD requests, maps 200/404/500 cleanly, and keeps HTTP/1.1 connections
+// reusable across consecutive probes.
+func TestS3HasObjectUsesHeadAndReusesConnections(t *testing.T) {
+	present := mkOutput(0x0a)
+	absent := mkOutput(0x0b)
+	forbidden := mkOutput(0x0c)
+	broken := mkOutput(0x0d)
+	presentPath := "/" + testBucket + "/" + keyspace{}.objectKey(present)
+	absentPath := "/" + testBucket + "/" + keyspace{}.objectKey(absent)
+	forbiddenPath := "/" + testBucket + "/" + keyspace{}.objectKey(forbidden)
+
+	s, f := newTestS3(t, "", func(f *fakeS3, w http.ResponseWriter, r *http.Request) {
+		f.record(r)
+		switch r.URL.Path {
+		case presentPath:
+			w.Header().Set("Content-Length", "1024")
+			w.WriteHeader(http.StatusOK)
+		case absentPath:
+			w.WriteHeader(http.StatusNotFound)
+		case forbiddenPath:
+			w.WriteHeader(http.StatusForbidden)
+		default:
+			w.WriteHeader(http.StatusInternalServerError)
+		}
+	})
+
+	for range 3 {
+		ok, err := s.HasObject(testCtx(t), present)
+		if err != nil || !ok {
+			t.Fatalf("HasObject(present) = (%v, %v), want (true, nil)", ok, err)
+		}
+	}
+	ok, err := s.HasObject(testCtx(t), absent)
+	if err != nil || ok {
+		t.Fatalf("HasObject(absent) = (%v, %v), want (false, nil)", ok, err)
+	}
+	if ok, err := s.HasObject(testCtx(t), forbidden); err == nil || ok {
+		t.Fatalf("HasObject(403) = (%v, %v), want (false, error)", ok, err)
+	}
+	if ok, err := s.HasObject(testCtx(t), broken); err == nil || ok {
+		t.Fatalf("HasObject(500) = (%v, %v), want (false, error)", ok, err)
+	}
+
+	reqs := f.all()
+	if len(reqs) < 5 {
+		t.Fatalf("got %d requests, want at least 5", len(reqs))
+	}
+	for i, req := range reqs {
+		if req.Method != http.MethodHead {
+			t.Fatalf("req[%d].Method = %s, want HEAD", i, req.Method)
+		}
+	}
+	if snap := s.Stats(); snap.ConnsReused == 0 {
+		t.Fatalf("ConnsReused = 0 across repeated HEAD probes (ConnsNew=%d)", snap.ConnsNew)
+	}
+}
+
 // TestS3PutObjectIsConditional pins that a body upload carries If-None-Match:
 // *. Bodies are content-addressed and immutable, so the conditional write is
 // what collapses head-then-put into one round trip.
