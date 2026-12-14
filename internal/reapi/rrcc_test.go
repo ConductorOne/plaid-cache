@@ -246,16 +246,120 @@ func TestRRCCLocalClosureDeduplicatesAndParallelizesRemoteProbes(t *testing.T) {
 	}
 }
 
+func TestRRCCLocalClosureTimeoutDegradesToNotFound(t *testing.T) {
+	prevTimeout := rrccClosureCheckTimeout
+	rrccClosureCheckTimeout = 100 * time.Millisecond
+	t.Cleanup(func() { rrccClosureCheckTimeout = prevTimeout })
+
+	shared := &rrccProbeRemote{
+		sharedActionCache: sharedActionCache{uploads: make(chan struct{}, 32)},
+		barrier: make(chan struct{}),
+	}
+	writer := newHarnessWithRemote(t, true, nil, shared)
+	reader := newHarnessWithRemote(t, true, nil, shared)
+
+	marker := []byte("recorded inputs timeout")
+	fileA := []byte("slow remote file")
+	putBlob(t, writer, marker)
+	shared.waitForUpload(t)
+	putBlob(t, writer, fileA)
+	shared.waitForUpload(t)
+
+	digestA := digestOf(fileA)
+	treeDigest := putTree(t, writer, &repb.Tree{
+		Root: &repb.Directory{
+			Files: []*repb.FileNode{{Name: "slow.txt", Digest: digestA}},
+		},
+	})
+	shared.waitForUpload(t)
+
+	action := digestOf([]byte("rrcc closure timeout"))
+	putRRCCActionResult(t, writer, action, digestOf(marker), treeDigest)
+	shared.waitForUpload(t)
+
+	shared.blockIDs = map[ids.OutputID]struct{}{mustOutputID(t, digestA): {}}
+	_, err := reader.ac.GetActionResult(ctx(t), &repb.GetActionResultRequest{ActionDigest: action})
+	if status.Code(err) != codes.NotFound {
+		t.Fatalf("GetActionResult error = %v, want NotFound on closure timeout", err)
+	}
+	if got := reader.srv.RRCCMetrics(); got.TimedOut != 1 || got.FileMissing != 0 {
+		t.Fatalf("RRCCMetrics = %+v, want TimedOut=1 FileMissing=0", got)
+	}
+}
+
+func TestRRCCLocalClosureSkipsLocalDigestsAndCancelsOnMiss(t *testing.T) {
+	shared := &rrccProbeRemote{
+		sharedActionCache: sharedActionCache{uploads: make(chan struct{}, 32)},
+		barrier: make(chan struct{}),
+	}
+	writer := newHarnessWithRemote(t, true, nil, shared)
+	reader := newHarnessWithRemote(t, true, nil, shared)
+
+	marker := []byte("recorded inputs mixed")
+	localFile := []byte("already local file")
+	slowFile := []byte("slow remote file canceled on miss")
+	missingFile := []byte("absent remote file")
+	putBlob(t, writer, marker)
+	shared.waitForUpload(t)
+	putBlob(t, writer, slowFile)
+	shared.waitForUpload(t)
+	// Stage localFile directly on reader so it is resident locally.
+	putBlob(t, reader, localFile)
+	shared.waitForUpload(t)
+
+	localDigest := digestOf(localFile)
+	slowDigest := digestOf(slowFile)
+	missingDigest := digestOf(missingFile)
+	treeDigest := putTree(t, writer, &repb.Tree{
+		Root: &repb.Directory{
+			Files: []*repb.FileNode{
+				{Name: "local.txt", Digest: localDigest},
+				{Name: "slow.txt", Digest: slowDigest},
+				{Name: "missing.txt", Digest: missingDigest},
+			},
+		},
+	})
+	shared.waitForUpload(t)
+
+	action := digestOf([]byte("rrcc mixed local and missing remote"))
+	putRRCCActionResult(t, writer, action, digestOf(marker), treeDigest)
+	shared.waitForUpload(t)
+
+	shared.forbidIDs = map[ids.OutputID]struct{}{mustOutputID(t, localDigest): {}}
+	shared.blockIDs = map[ids.OutputID]struct{}{mustOutputID(t, slowDigest): {}}
+
+	_, err := reader.ac.GetActionResult(ctx(t), &repb.GetActionResultRequest{ActionDigest: action})
+	if status.Code(err) != codes.NotFound {
+		t.Fatalf("GetActionResult error = %v, want NotFound on missing remote file", err)
+	}
+	if got := shared.forbiddenCalls.Load(); got != 0 {
+		t.Fatalf("HasObject called %d times for already-local digest, want 0", got)
+	}
+	if got := reader.srv.RRCCMetrics(); got.FileMissing != 1 || got.TimedOut != 0 {
+		t.Fatalf("RRCCMetrics = %+v, want FileMissing=1 TimedOut=0", got)
+	}
+}
+
 type rrccProbeRemote struct {
 	sharedActionCache
 	armBarrier      atomic.Bool
 	targetIDs       map[ids.OutputID]struct{}
+	blockIDs        map[ids.OutputID]struct{}
+	forbidIDs       map[ids.OutputID]struct{}
 	targetHeadCalls atomic.Int32
+	forbiddenCalls  atomic.Int32
 	barrierOnce     sync.Once
 	barrier         chan struct{}
 }
 
 func (r *rrccProbeRemote) HasObject(ctx context.Context, output ids.OutputID) (bool, error) {
+	if _, forbidden := r.forbidIDs[output]; forbidden {
+		r.forbiddenCalls.Add(1)
+	}
+	if _, blocked := r.blockIDs[output]; blocked {
+		<-ctx.Done()
+		return false, ctx.Err()
+	}
 	if r.armBarrier.Load() {
 		if _, isTarget := r.targetIDs[output]; isTarget {
 			if r.targetHeadCalls.Add(1) >= 2 {

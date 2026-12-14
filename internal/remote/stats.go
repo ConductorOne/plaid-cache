@@ -37,7 +37,7 @@ type stats struct {
 	ops [numOperations][numOutcomes]histogram
 }
 
-// operation is one of the four calls this package makes against the shared
+// operation is one of the five calls this package makes against the shared
 // tier.
 //
 // It is an index rather than a string so that recording one costs an array
@@ -50,8 +50,8 @@ const (
 	opGetAction operation = iota
 	opPutAction
 	opGetObject
-	opHeadObject
 	opPutObject
+	opHeadObject
 	numOperations
 )
 
@@ -122,7 +122,7 @@ func (o outcome) String() string {
 //     either finishes or hits the caller's timeout, and the overflow bucket and
 //     the count say which without another handful of series.
 //
-// Thirteen edges across twelve operation-and-outcome pairs is the ceiling on what
+// Thirteen edges across fifteen operation-and-outcome pairs is the ceiling on what
 // this family can emit, and it is a ceiling rather than a function of load.
 var durationBuckets = [...]float64{
 	0.001, 0.0025, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1, 2.5, 5, 10,

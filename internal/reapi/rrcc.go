@@ -21,15 +21,15 @@ const (
 	// an action-cache lookup into unbounded metadata work.
 	outputMetadataLimit = 16 << 20
 
-	// rrccClosureCheckTimeout bounds remote closure verification so a cold
-	// shared-tier lookup degrades to a cache miss instead of stalling
-	// GetActionResult until the client's RPC deadline expires.
-	rrccClosureCheckTimeout = 5 * time.Second
-
 	// rrccClosureConcurrency bounds concurrent shared-tier presence probes for
 	// one repository-contents Tree.
 	rrccClosureConcurrency = 16
 )
+
+// rrccClosureCheckTimeout bounds remote closure verification so a cold
+// shared-tier lookup degrades to a cache miss instead of stalling
+// GetActionResult until the client's RPC deadline expires. Var for tests.
+var rrccClosureCheckTimeout = 5 * time.Second
 
 // RRCCMetricsSnapshot reports local-closure observations for Bazel's experimental
 // remote repository-contents cache entries.
@@ -38,6 +38,7 @@ type RRCCMetricsSnapshot struct {
 	MarkerMissing int64
 	TreeMissing   int64
 	FileMissing   int64
+	TimedOut      int64
 	Malformed     int64
 }
 
@@ -46,6 +47,7 @@ type rrccMetrics struct {
 	markerMissing atomic.Int64
 	treeMissing   atomic.Int64
 	fileMissing   atomic.Int64
+	timedOut      atomic.Int64
 	malformed     atomic.Int64
 }
 
@@ -56,6 +58,7 @@ func (m *rrccMetrics) Snapshot() RRCCMetricsSnapshot {
 		MarkerMissing: m.markerMissing.Load(),
 		TreeMissing:   m.treeMissing.Load(),
 		FileMissing:   m.fileMissing.Load(),
+		TimedOut:      m.timedOut.Load(),
 		Malformed:     m.malformed.Load(),
 	}
 }
@@ -76,6 +79,11 @@ func (s *Server) validateRRCCLocalClosure(ctx context.Context, result *repb.Acti
 	defer cancel()
 
 	if !s.hasCAS(ctx, marker) {
+		if ctx.Err() != nil {
+			s.rrccMetrics.timedOut.Add(1)
+			s.logf("bazel grpc: rrcc local closure timed out checking marker %s: %v", marker.GetHash(), ctx.Err())
+			return false
+		}
 		s.rrccMetrics.markerMissing.Add(1)
 		s.logf("bazel grpc: rrcc local closure missing marker %s", marker.GetHash())
 		return false
@@ -88,6 +96,11 @@ func (s *Server) validateRRCCLocalClosure(ctx context.Context, result *repb.Acti
 	}
 	file, size, ok := s.store.Open(ctx, bazel.KindCAS, treeDigest)
 	if !ok {
+		if ctx.Err() != nil {
+			s.rrccMetrics.timedOut.Add(1)
+			s.logf("bazel grpc: rrcc local closure timed out opening tree %s: %v", tree.GetHash(), ctx.Err())
+			return false
+		}
 		s.rrccMetrics.treeMissing.Add(1)
 		s.logf("bazel grpc: rrcc local closure missing tree %s", tree.GetHash())
 		return false
@@ -151,7 +164,8 @@ func (s *Server) validateRRCCLocalClosure(ctx context.Context, result *repb.Acti
 		return false
 	}
 	if ctx.Err() != nil {
-		s.rrccMetrics.fileMissing.Add(1)
+		s.rrccMetrics.timedOut.Add(1)
+		s.logf("bazel grpc: rrcc local closure timed out: %v", ctx.Err())
 		return false
 	}
 	s.rrccMetrics.complete.Add(1)
@@ -179,6 +193,11 @@ func (s *Server) probeRemoteCAS(ctx context.Context, digests []bazel.Digest) boo
 					return
 				}
 				if !s.store.HasRemote(probeCtx, bazel.KindCAS, d) {
+					// Distinguish a genuine miss from parent timeout/cancellation
+					// so slow shared-tier probes are not reported as missing files.
+					if ctx.Err() != nil {
+						return
+					}
 					if missing.CompareAndSwap(false, true) {
 						s.rrccMetrics.fileMissing.Add(1)
 						s.logf("bazel grpc: rrcc local closure missing file %s", d)
@@ -205,7 +224,8 @@ feed:
 		return false
 	}
 	if ctx.Err() != nil {
-		s.rrccMetrics.fileMissing.Add(1)
+		s.rrccMetrics.timedOut.Add(1)
+		s.logf("bazel grpc: rrcc local closure timed out probing %d remote files: %v", len(digests), ctx.Err())
 		return false
 	}
 	return true

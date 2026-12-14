@@ -358,9 +358,11 @@ func TestS3GetObjectServerErrorIsNotMiss(t *testing.T) {
 func TestS3HasObjectUsesHeadAndReusesConnections(t *testing.T) {
 	present := mkOutput(0x0a)
 	absent := mkOutput(0x0b)
-	broken := mkOutput(0x0c)
+	forbidden := mkOutput(0x0c)
+	broken := mkOutput(0x0d)
 	presentPath := "/" + testBucket + "/" + keyspace{}.objectKey(present)
 	absentPath := "/" + testBucket + "/" + keyspace{}.objectKey(absent)
+	forbiddenPath := "/" + testBucket + "/" + keyspace{}.objectKey(forbidden)
 
 	s, f := newTestS3(t, "", func(f *fakeS3, w http.ResponseWriter, r *http.Request) {
 		f.record(r)
@@ -370,6 +372,8 @@ func TestS3HasObjectUsesHeadAndReusesConnections(t *testing.T) {
 			w.WriteHeader(http.StatusOK)
 		case absentPath:
 			w.WriteHeader(http.StatusNotFound)
+		case forbiddenPath:
+			w.WriteHeader(http.StatusForbidden)
 		default:
 			w.WriteHeader(http.StatusInternalServerError)
 		}
@@ -384,6 +388,9 @@ func TestS3HasObjectUsesHeadAndReusesConnections(t *testing.T) {
 	ok, err := s.HasObject(testCtx(t), absent)
 	if err != nil || ok {
 		t.Fatalf("HasObject(absent) = (%v, %v), want (false, nil)", ok, err)
+	}
+	if ok, err := s.HasObject(testCtx(t), forbidden); err == nil || ok {
+		t.Fatalf("HasObject(403) = (%v, %v), want (false, error)", ok, err)
 	}
 	if ok, err := s.HasObject(testCtx(t), broken); err == nil || ok {
 		t.Fatalf("HasObject(500) = (%v, %v), want (false, error)", ok, err)
