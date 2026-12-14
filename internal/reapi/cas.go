@@ -8,6 +8,7 @@ import (
 	"context"
 	"errors"
 	"io"
+	"sync"
 
 	repb "github.com/bazelbuild/remote-apis/build/bazel/remote/execution/v2"
 	rpcstatus "google.golang.org/genproto/googleapis/rpc/status"
@@ -192,16 +193,52 @@ func (c *casService) BatchReadBlobs(ctx context.Context, req *repb.BatchReadBlob
 		}
 	}
 
-	resp := &repb.BatchReadBlobsResponse{
-		Responses: make([]*repb.BatchReadBlobsResponse_Response, 0, len(req.GetDigests())),
+	digests := req.GetDigests()
+	if len(digests) == 0 {
+		return &repb.BatchReadBlobsResponse{}, nil
 	}
-	for _, bd := range req.GetDigests() {
-		resp.Responses = append(resp.Responses, c.readOne(ctx, bd, compressor))
+	responses := make([]*repb.BatchReadBlobsResponse_Response, len(digests))
+	if len(digests) == 1 {
+		responses[0] = c.readOne(ctx, digests[0], compressor)
 		if err := ctx.Err(); err != nil {
 			return nil, status.FromContextError(err).Err()
 		}
+		return &repb.BatchReadBlobsResponse{Responses: responses}, nil
 	}
-	return resp, nil
+
+	// Per-RPC concurrency cap for multi-digest batches.
+	const batchReadConcurrency = 16
+	workers := min(batchReadConcurrency, len(digests))
+	jobs := make(chan int, workers)
+	var wg sync.WaitGroup
+	for range workers {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for i := range jobs {
+				if ctx.Err() != nil {
+					return
+				}
+				responses[i] = c.readOne(ctx, digests[i], compressor)
+			}
+		}()
+	}
+
+feed:
+	for i := range digests {
+		select {
+		case jobs <- i:
+		case <-ctx.Done():
+			break feed
+		}
+	}
+	close(jobs)
+	wg.Wait()
+
+	if err := ctx.Err(); err != nil {
+		return nil, status.FromContextError(err).Err()
+	}
+	return &repb.BatchReadBlobsResponse{Responses: responses}, nil
 }
 
 // readOne returns one blob of a batch.

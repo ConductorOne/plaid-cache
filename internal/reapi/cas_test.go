@@ -5,9 +5,15 @@ package reapi
 
 import (
 	"bytes"
+	"context"
+	"io"
+	"sync"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/conductorone/plaid-cache/internal/bazel"
+	"github.com/conductorone/plaid-cache/internal/ids"
 
 	repb "github.com/bazelbuild/remote-apis/build/bazel/remote/execution/v2"
 	"google.golang.org/grpc/codes"
@@ -325,6 +331,64 @@ func TestUnservedDigestFunctionIsRefused(t *testing.T) {
 	if status.Code(err) != codes.InvalidArgument {
 		t.Fatalf("blake3 request = %v, want InvalidArgument", err)
 	}
+}
+
+// TestBatchReadBlobsReadsRemoteConcurrently verifies that BatchReadBlobs
+// hydrates multiple cold shared-tier blobs concurrently and preserves request
+// ordering in the response.
+func TestBatchReadBlobsReadsRemoteConcurrently(t *testing.T) {
+	shared := &batchReadBarrierRemote{
+		sharedActionCache: sharedActionCache{uploads: make(chan struct{}, 16)},
+		barrier:           make(chan struct{}),
+	}
+	writer := newHarnessWithRemote(t, true, nil, shared)
+	reader := newHarnessWithRemote(t, true, nil, shared)
+
+	bodyA := []byte("alpha blob body")
+	bodyB := []byte("beta blob body")
+	putBlob(t, writer, bodyA)
+	shared.waitForUpload(t)
+	putBlob(t, writer, bodyB)
+	shared.waitForUpload(t)
+
+	shared.armBarrier.Store(true)
+	resp, err := reader.cas.BatchReadBlobs(ctx(t), &repb.BatchReadBlobsRequest{
+		Digests: []*repb.Digest{digestOf(bodyA), digestOf(bodyB)},
+	})
+	if err != nil {
+		t.Fatalf("BatchReadBlobs: %v", err)
+	}
+	if len(resp.GetResponses()) != 2 {
+		t.Fatalf("len(Responses) = %d, want 2", len(resp.GetResponses()))
+	}
+	if !bytes.Equal(resp.GetResponses()[0].GetData(), bodyA) || !bytes.Equal(resp.GetResponses()[1].GetData(), bodyB) {
+		t.Fatalf("Responses = [%q, %q], want [%q, %q]",
+			resp.GetResponses()[0].GetData(), resp.GetResponses()[1].GetData(), bodyA, bodyB)
+	}
+}
+
+type batchReadBarrierRemote struct {
+	sharedActionCache
+	armBarrier  atomic.Bool
+	arrived     atomic.Int32
+	barrierOnce sync.Once
+	barrier     chan struct{}
+}
+
+func (b *batchReadBarrierRemote) GetObject(ctx context.Context, output ids.OutputID) (io.ReadCloser, int64, error) {
+	if b.armBarrier.Load() {
+		if b.arrived.Add(1) >= 2 {
+			b.barrierOnce.Do(func() { close(b.barrier) })
+		}
+		select {
+		case <-b.barrier:
+		case <-ctx.Done():
+			return nil, 0, ctx.Err()
+		case <-time.After(3 * time.Second):
+			return nil, 0, context.DeadlineExceeded
+		}
+	}
+	return b.sharedActionCache.GetObject(ctx, output)
 }
 
 // putBlob stores one blob through the batch path.
